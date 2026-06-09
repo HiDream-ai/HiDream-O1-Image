@@ -61,6 +61,14 @@ def main():
              "max_size=2048 and use its dimensions for the target image "
              "(preserves the reference's aspect ratio).",
     )
+    p.add_argument(
+        "--reference_rope_offset",
+        type=int,
+        default=32,
+        help="Offset raw reference patch RoPE positions. A small default "
+             "separates reference patches from target noise patches at small "
+             "resolutions; set to 0 to restore the previous behavior.",
+    )
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "CUDA is required for inference."
@@ -115,6 +123,7 @@ def main():
         seed=args.seed,
         keep_original_aspect=args.keep_original_aspect,
         layout_bboxes = args.layout_bboxes,
+        reference_rope_offset=args.reference_rope_offset,
         **extra_kwargs,
     )
     image.save(args.output_image)

@@ -122,6 +122,7 @@ def generate_image(
         noise_clip_std: float = 0.0,
         keep_original_aspect: bool = False,
         layout_bboxes: str = None,
+        reference_rope_offset: int = 32,
         callback=None,
 ) -> Image.Image:
     device = model.device
@@ -290,6 +291,12 @@ def generate_image(
             )
             txt_seq_len = input_ids.shape[-1]
             all_seq_len = position_ids.shape[-1]
+            if reference_rope_offset and total_ref_len > 0:
+                # Keep raw reference patches in a nearby but distinct RoPE
+                # frame from the target noise patches.
+                ref_start = txt_seq_len + tgt_image_len
+                ref_end = ref_start + total_ref_len
+                position_ids[:, :, ref_start:ref_end] += int(reference_rope_offset)
 
             token_types_raw = torch.zeros((1, all_seq_len), dtype=input_ids.dtype)
             bgn = txt_seq_len - TIMESTEP_TOKEN_NUM
