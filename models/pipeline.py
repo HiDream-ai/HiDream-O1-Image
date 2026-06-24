@@ -104,18 +104,6 @@ def clamp_tensor(tensor, percentage = 0.1):
     return torch.clamp(tensor.float(), min=lower_bound, max=upper_bound).to(src_dtype)
 
 @torch.no_grad()
-def build_noise_z(height, width, device, dtype, seed=42, noise_scale=NOISE_SCALE):
-    h_patches = height // PATCH_SIZE
-    w_patches = width // PATCH_SIZE
-    noise = noise_scale * torch.randn(
-        (1, 3, h_patches * PATCH_SIZE, w_patches * PATCH_SIZE),
-        generator=torch.Generator('cpu').manual_seed(seed + 1),
-    ).to(device, dtype)
-    return einops.rearrange(noise, 'B C (H p1) (W p2) -> B (H W) (C p1 p2)',
-                            p1=PATCH_SIZE, p2=PATCH_SIZE)
-
-
-@torch.no_grad()
 def generate_image(
         model,
         processor,
