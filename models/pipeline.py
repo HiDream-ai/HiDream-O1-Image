@@ -104,6 +104,18 @@ def clamp_tensor(tensor, percentage = 0.1):
     return torch.clamp(tensor.float(), min=lower_bound, max=upper_bound).to(src_dtype)
 
 @torch.no_grad()
+def build_noise_z(height, width, device, dtype, seed=42, noise_scale=NOISE_SCALE):
+    h_patches = height // PATCH_SIZE
+    w_patches = width // PATCH_SIZE
+    noise = noise_scale * torch.randn(
+        (1, 3, h_patches * PATCH_SIZE, w_patches * PATCH_SIZE),
+        generator=torch.Generator('cpu').manual_seed(seed + 1),
+    ).to(device, dtype)
+    return einops.rearrange(noise, 'B C (H p1) (W p2) -> B (H W) (C p1 p2)',
+                            p1=PATCH_SIZE, p2=PATCH_SIZE)
+
+
+@torch.no_grad()
 def generate_image(
         model,
         processor,
@@ -330,32 +342,6 @@ def generate_image(
     torch.manual_seed(seed + 1)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed + 1)
 
-    def forward_once(sample, z_in, t_pixeldit, precomputed_image_embeds=None, precomputed_deepstack_image_embeds=None):
-        with torch.autocast(device.type, dtype=dtype, cache_enabled=False):
-            kwargs = {
-                "input_ids": sample['input_ids'],
-                "position_ids": sample['position_ids'],
-                "vinputs": z_in,
-                "timestep": t_pixeldit.reshape(-1).to(device),
-                "token_types": sample['token_types'],
-                "use_flash_attn": True,
-                "precomputed_image_embeds": precomputed_image_embeds,
-                "precomputed_deepstack_image_embeds": precomputed_deepstack_image_embeds
-            }
-            if "pixel_values" in sample: kwargs["pixel_values"] = sample["pixel_values"]
-            if "image_grid_thw" in sample: kwargs["image_grid_thw"] = sample["image_grid_thw"]
-
-            outputs = model(**kwargs)
-            
-        x_pred = outputs.x_pred
-        emb = getattr(outputs, "cond_image_embeds", None)
-        ds_emb = getattr(outputs, "cond_deepstack_image_embeds", None)
-        # x_pred = clamp_tensor(x_pred, percentage = 0.01)
-        if ref_patches is None:
-            return x_pred[0, sample['vinput_mask'][0]].unsqueeze(0)
-        else:
-            return x_pred[0, sample['vinput_mask'][0]][:tgt_image_len].unsqueeze(0), emb, ds_emb
-
     def _decode_x0_preview(x0_pred):
         """Convert a model-predicted x_0 (patch layout, [-1,1]) to a PIL image."""
         img_t = (x0_pred.float() + 1) / 2
@@ -369,29 +355,104 @@ def generate_image(
     cond_image_embeds = None
     cond_deepstack_image_embeds = None
 
-    for step_idx, step_t in enumerate(tqdm.tqdm(sched.timesteps, desc="Generating")):
-        t_pixeldit = 1.0 - step_t.float() / 1000.0
-        sigma = (step_t.float() / 1000.0).to(dtype=torch.float32).clamp_min(T_EPS)
+    autocast_device = device.type
 
-        if ref_patches is None:
-            x_pred_cond = forward_once(samples[0], z.clone(), t_pixeldit)
-            v_cond = (x_pred_cond.to(dtype=torch.float32) - z.to(dtype=torch.float32)) / sigma
+    if ref_patches is None:
+        # ── T2I optimized path ──────────────────────────────────────────────
+        # Precompute static text embeddings and masks
+        cond_input_ids = samples[0]['input_ids']
+        cond_text_embeds = model.get_input_embeddings()(cond_input_ids).to(device, dtype)
+        cond_tms_mask = (cond_input_ids == model.model.tms_token_id)
+        cond_position_ids = samples[0]['position_ids']
+        cond_token_types = samples[0]['token_types']
+        cond_vinput_mask = samples[0]['vinput_mask']
+
+        if len(samples) > 1:
+            uncond_input_ids = samples[1]['input_ids']
+            uncond_text_embeds = model.get_input_embeddings()(uncond_input_ids).to(device, dtype)
+            uncond_tms_mask = (uncond_input_ids == model.model.tms_token_id)
+            uncond_position_ids = samples[1]['position_ids']
+            uncond_token_types = samples[1]['token_types']
+            uncond_vinput_mask = samples[1]['vinput_mask']
+
+        _step_fn = model.model.forward_generation_step
+
+        for step_idx, step_t in enumerate(tqdm.tqdm(sched.timesteps, desc="Generating")):
+            t_pixeldit = 1.0 - step_t.float() / 1000.0
+            sigma_val = step_t.float().clamp_min(T_EPS * 1000.0) / 1000.0
+            sigma = sigma_val.to(dtype=torch.float32)
+
+            timestep_input = t_pixeldit.reshape(-1).to(device)
+
+            with torch.autocast(autocast_device, dtype=dtype, cache_enabled=False):
+                x_pred_cond_all = _step_fn(cond_text_embeds, timestep_input,
+                                           z, cond_position_ids,
+                                           cond_token_types, cond_tms_mask)
+            x_pred_cond = x_pred_cond_all[0, cond_vinput_mask[0]].unsqueeze(0)
+            v_cond = (x_pred_cond.to(torch.float32) - z.to(torch.float32)) / sigma
 
             if len(samples) > 1:
-                x_pred_uncond = forward_once(samples[1], z.clone(), t_pixeldit)
-                v_uncond = (x_pred_uncond.to(dtype=torch.float32) - z.to(dtype=torch.float32)) / sigma
+                with torch.autocast(autocast_device, dtype=dtype, cache_enabled=False):
+                    x_pred_uncond_all = _step_fn(uncond_text_embeds, timestep_input,
+                                                 z, uncond_position_ids,
+                                                 uncond_token_types, uncond_tms_mask)
+                x_pred_uncond = x_pred_uncond_all[0, uncond_vinput_mask[0]].unsqueeze(0)
+                v_uncond = (x_pred_uncond.to(torch.float32) - z.to(torch.float32)) / sigma
                 v_guided = v_uncond + guidance_scale * (v_cond - v_uncond)
             else:
                 v_guided = v_cond
             preview_x0 = x_pred_cond
-        else:
+
+            model_output = -v_guided
+            if scheduler_name == "flash":
+                z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(),
+                               s_noise=noise_scale_schedule[step_idx], noise_clip_std=noise_clip_std,
+                               return_dict=False)[0].to(dtype)
+            else:
+                z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(),
+                               return_dict=False)[0].to(dtype)
+
+            if callback is not None:
+                try:
+                    callback(step_idx, len(sched.timesteps),
+                             lambda x0=preview_x0: _decode_x0_preview(x0))
+                except Exception:
+                    pass
+    else:
+        # ── I2I path (kept unchanged) ───────────────────────────────────────
+        def forward_once(sample, z_in, t_pixeldit, precomputed_image_embeds=None, precomputed_deepstack_image_embeds=None):
+            with torch.autocast(autocast_device, dtype=dtype, cache_enabled=False):
+                kwargs = {
+                    "input_ids": sample['input_ids'],
+                    "position_ids": sample['position_ids'],
+                    "vinputs": z_in,
+                    "timestep": t_pixeldit.reshape(-1).to(device),
+                    "token_types": sample['token_types'],
+                    "use_flash_attn": True,
+                    "precomputed_image_embeds": precomputed_image_embeds,
+                    "precomputed_deepstack_image_embeds": precomputed_deepstack_image_embeds
+                }
+                if "pixel_values" in sample: kwargs["pixel_values"] = sample["pixel_values"]
+                if "image_grid_thw" in sample: kwargs["image_grid_thw"] = sample["image_grid_thw"]
+                outputs = model(**kwargs)
+            x_pred = outputs.x_pred
+            emb = getattr(outputs, "cond_image_embeds", None)
+            ds_emb = getattr(outputs, "cond_deepstack_image_embeds", None)
+            if ref_patches is None:
+                return x_pred[0, sample['vinput_mask'][0]].unsqueeze(0)
+            else:
+                return x_pred[0, sample['vinput_mask'][0]][:tgt_image_len].unsqueeze(0), emb, ds_emb
+
+        for step_idx, step_t in enumerate(tqdm.tqdm(sched.timesteps, desc="Generating")):
+            t_pixeldit = 1.0 - step_t.float() / 1000.0
+            sigma_val = step_t.float().clamp_min(T_EPS * 1000.0) / 1000.0
+            sigma = sigma_val.to(dtype=torch.float32)
+
             vinputs = torch.cat([z, ref_patches], dim=1)
             x_vis_list = []
             for sample in samples:
                 xp, emb, ds_emb = forward_once(
-                    sample, 
-                    vinputs, 
-                    t_pixeldit, 
+                    sample, vinputs, t_pixeldit,
                     precomputed_image_embeds=cond_image_embeds,
                     precomputed_deepstack_image_embeds=cond_deepstack_image_embeds
                 )
@@ -399,9 +460,7 @@ def generate_image(
                     cond_image_embeds = emb.detach()
                     cond_deepstack_image_embeds = [d.detach() for d in ds_emb]
                 x_vis_list.append(xp)
-            #x_vis_list = [forward_once(sample, vinputs, t_pixeldit) for sample in samples]
             x_vis_stacked = torch.cat(x_vis_list, dim=0)
-            
             z_rep = z.expand(len(samples), -1, -1)
             v_pred = (x_vis_stacked.to(dtype=torch.float32) - z_rep.to(dtype=torch.float32)) / sigma
 
@@ -413,21 +472,21 @@ def generate_image(
                 v_guided = v_cond
             preview_x0 = x_vis_list[0]
 
-        model_output = -v_guided
-        # model_output = clamp_tensor(model_output, percentage = 0.05)
-        if scheduler_name == "flash":
-            z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(), s_noise=noise_scale_schedule[step_idx], noise_clip_std=noise_clip_std, return_dict=False)[0].to(dtype)
-        else:
-            z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(), return_dict=False)[0].to(dtype)
+            model_output = -v_guided
+            if scheduler_name == "flash":
+                z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(),
+                               s_noise=noise_scale_schedule[step_idx], noise_clip_std=noise_clip_std,
+                               return_dict=False)[0].to(dtype)
+            else:
+                z = sched.step(model_output.float(), step_t.to(dtype=torch.float32), z.float(),
+                               return_dict=False)[0].to(dtype)
 
-        if callback is not None:
-            try:
-                # Pass a closure that captures the current step's x0 prediction.
-                # Use a default-arg binding to avoid late-binding issues.
-                callback(step_idx, len(sched.timesteps),
-                         lambda x0=preview_x0: _decode_x0_preview(x0))
-            except Exception:
-                pass
+            if callback is not None:
+                try:
+                    callback(step_idx, len(sched.timesteps),
+                             lambda x0=preview_x0: _decode_x0_preview(x0))
+                except Exception:
+                    pass
 
     img = (z + 1) / 2
     img = einops.rearrange(img.cpu().float(), 'B (H W) (C p1 p2) -> B C (H p1) (W p2)', H=h_patches, W=w_patches, p1=PATCH_SIZE, p2=PATCH_SIZE)

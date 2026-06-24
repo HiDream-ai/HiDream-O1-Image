@@ -1,5 +1,7 @@
 import argparse
+import time
 import torch
+import torch._dynamo
 import os
 from transformers import AutoProcessor
 from models.qwen3_vl_transformers import Qwen3VLForConditionalGeneration
@@ -61,6 +63,24 @@ def main():
              "max_size=2048 and use its dimensions for the target image "
              "(preserves the reference's aspect ratio).",
     )
+    p.add_argument(
+        "--compile",
+        type=str,
+        default=None,
+        nargs="?",
+        const="default",
+        choices=["default", "reduce-overhead", "max-autotune"],
+        help="Compile forward_generation_step with torch.compile "
+             "(default|reduce-overhead|max-autotune). "
+             "First run includes compilation overhead.",
+    )
+    p.add_argument(
+        "--benchmark_runs",
+        type=int,
+        default=1,
+        help="Number of repeated inference runs for benchmarking. "
+             "Only the last image is saved.",
+    )
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "CUDA is required for inference."
@@ -70,6 +90,16 @@ def main():
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         args.model_path, torch_dtype=torch.bfloat16, device_map="cuda"
     ).eval()
+
+    if args.compile is not None:
+        torch._dynamo.config.suppress_errors = True
+        torch.set_float32_matmul_precision('high')
+        print(f"[compile] Compiling forward_generation_step (mode={args.compile})...")
+        model.model.forward_generation_step = torch.compile(
+            model.model.forward_generation_step,
+            mode=args.compile,
+            dynamic=True,
+        )
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output_image)), exist_ok=True)
     tokenizer = get_tokenizer(processor)
@@ -100,25 +130,53 @@ def main():
             extra_kwargs["noise_scale_end"] = args.noise_scale_end
             extra_kwargs["noise_clip_std"] = args.noise_clip_std
 
-    image = generate_image(
-        model=model,
-        processor=processor,
-        prompt=args.prompt,
-        ref_image_paths=args.ref_images,
-        height=args.height,
-        width=args.width,
-        num_inference_steps=num_inference_steps,
-        guidance_scale=guidance_scale,
-        shift=shift,
-        timesteps_list=timesteps_list,
-        scheduler_name=scheduler_name,
-        seed=args.seed,
-        keep_original_aspect=args.keep_original_aspect,
-        layout_bboxes = args.layout_bboxes,
-        **extra_kwargs,
-    )
-    image.save(args.output_image)
-    print(f"[inference] Saved -> {args.output_image}")
+    # ── Benchmark loop ──────────────────────────────────────────────────
+    # First run acts as warmup (caches cuDNN heuristics); steady state is runs 2+
+    times = []
+    for run_idx in range(args.benchmark_runs):
+        if args.benchmark_runs > 1:
+            print(f"[benchmark] Run {run_idx + 1}/{args.benchmark_runs}")
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+        t0 = time.time()
+
+        image = generate_image(
+            model=model,
+            processor=processor,
+            prompt=args.prompt,
+            ref_image_paths=args.ref_images,
+            height=args.height,
+            width=args.width,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            shift=shift,
+            timesteps_list=timesteps_list,
+            scheduler_name=scheduler_name,
+            seed=args.seed,
+            keep_original_aspect=args.keep_original_aspect,
+            layout_bboxes=args.layout_bboxes,
+            **extra_kwargs,
+        )
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed = time.time() - t0
+        times.append(elapsed)
+        peak_mem = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0
+
+        print(f"[benchmark] Run {run_idx + 1}: {elapsed:.2f}s  (peak mem: {peak_mem:.2f} GB)")
+
+        if run_idx == args.benchmark_runs - 1:
+            image.save(args.output_image)
+            print(f"[inference] Saved -> {args.output_image}")
+
+    if args.benchmark_runs > 1:
+        steady = times[1:] if len(times) > 1 else times
+        print(f"\n[benchmark] Per-run times: {[f'{t:.2f}s' for t in times]}")
+        print(f"[benchmark] Steady-state avg (last {len(steady)} runs): {sum(steady)/len(steady):.2f}s")
+        print(f"[benchmark] It/s (steady): {num_inference_steps / (sum(steady)/len(steady)):.2f}")
 
 if __name__ == "__main__":
     main()

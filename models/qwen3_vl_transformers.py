@@ -432,6 +432,52 @@ class Qwen3VLTextAttention(nn.Module):
             self.head_dim, eps=config.rms_norm_eps
         )  # thus post q_norm does not need reshape
 
+    def forward_flash_two_pass(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        idx_ar: torch.Tensor,
+        **kwargs,
+    ) -> tuple[torch.Tensor, None]:
+        """Two-pass flash attention for diffusion generation.
+
+        Pass 1: causal attention on AR (text) tokens only.
+        Pass 2: bidirectional attention on all tokens.
+        Replace AR positions in bidirectional output with causal result.
+        """
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        q = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+        k = self.k_norm(self.k_proj(hidden_states).view(hidden_shape))
+        v = self.v_proj(hidden_states).view(hidden_shape)
+
+        cos_pe, sin_pe = position_embeddings
+        q_r = q.transpose(1, 2)
+        k_r = k.transpose(1, 2)
+        q_r, k_r = apply_rotary_pos_emb(q_r, k_r, cos_pe, sin_pe)
+        q = q_r.transpose(1, 2).contiguous()
+        k = k_r.transpose(1, 2).contiguous()
+        v = v.contiguous()
+
+        softmax_scale = self.head_dim ** -0.5
+
+        q_ar = q[:, idx_ar].contiguous()
+        k_ar = k[:, idx_ar].contiguous()
+        v_ar = v[:, idx_ar].contiguous()
+        result_ar = _flash_attn_func(q_ar.to(torch.bfloat16), k_ar.to(torch.bfloat16), v_ar.to(torch.bfloat16), softmax_scale=softmax_scale, causal=True)
+        out_ar = result_ar[0] if isinstance(result_ar, tuple) else result_ar
+
+        result_full = _flash_attn_func(q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16), softmax_scale=softmax_scale, causal=False)
+        out_full = result_full[0] if isinstance(result_full, tuple) else result_full
+
+        out_full = out_full.clone()
+        out_full[:, idx_ar] = out_ar
+
+        attn_output = out_full.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+        return attn_output, None
+
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(
         self,
@@ -503,6 +549,27 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
         self.mlp = Qwen3VLTextMLP(config)
         self.input_layernorm = Qwen3VLTextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3VLTextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward_flash(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        idx_ar: torch.Tensor,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn.forward_flash_two_pass(
+            hidden_states,
+            position_embeddings=position_embeddings,
+            idx_ar=idx_ar,
+        )
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states
 
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(
@@ -1280,105 +1347,33 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
 
         text_model = self.language_model
 
-        # Compute rotary position embeddings
         if position_ids.ndim == 2:
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
         elif position_ids.ndim == 3 and position_ids.shape[0] == 4:
-            position_ids = position_ids[1:]  # drop text_position_ids dim
+            position_ids = position_ids[1:]
         position_embeddings = text_model.rotary_emb(inputs_embeds, position_ids)
         cos, sin = position_embeddings
 
-        # Precompute AR token indices (same layout for all batch items)
-        is_gen = token_types[0].bool()  # [seq_len]
-        idx_ar = torch.nonzero(~is_gen, as_tuple=False).squeeze(-1)  # [n_ar]
+        is_gen = token_types[0].bool()
+        idx_ar = torch.nonzero(~is_gen, as_tuple=False).squeeze(-1)
 
         hidden_states = inputs_embeds
         mid_results = [] if return_mid_results_layers else None
 
         use_gc = text_model.gradient_checkpointing and torch.is_grad_enabled()
 
-        def _flash_layer_forward(hidden_states, decoder_layer, cos, sin, idx_ar):
-            """Flash attention layer forward compatible with FSDP2.
-
-            Calls decoder_layer(...) through its __call__ to trigger FSDP hooks
-            (which swap DTensor parameters to plain tensors), with self_attn.forward
-            temporarily replaced by a custom two-pass flash attention implementation.
-            """
-            original_attn_forward = decoder_layer.self_attn.forward
-
-            def _custom_flash_attn(hidden_states, position_embeddings, attention_mask=None, **kwargs):
-                attn = decoder_layer.self_attn
-                input_shape = hidden_states.shape[:-1]
-                head_dim = attn.head_dim
-                hidden_shape = (*input_shape, -1, head_dim)
-
-                # Q, K, V projections
-                q = attn.q_norm(attn.q_proj(hidden_states).view(hidden_shape))
-                k = attn.k_norm(attn.k_proj(hidden_states).view(hidden_shape))
-                v = attn.v_proj(hidden_states).view(hidden_shape)
-
-                # Apply rotary position embedding (expects [B, H, S, D])
-                cos_pe, sin_pe = position_embeddings
-                q_r = q.transpose(1, 2)  # [B, H, S, D]
-                k_r = k.transpose(1, 2)  # [B, KVH, S, D]
-                q_r, k_r = apply_rotary_pos_emb(q_r, k_r, cos_pe, sin_pe)
-                q = q_r.transpose(1, 2).contiguous()  # [B, S, H, D]
-                k = k_r.transpose(1, 2).contiguous()  # [B, S, KVH, D]
-                v = v.contiguous()
-
-                softmax_scale = head_dim ** -0.5
-
-                # --- Two-pass flash attention ---
-                # Pass 1: causal attention on AR tokens only
-                q_ar = q[:, idx_ar].contiguous()
-                k_ar = k[:, idx_ar].contiguous()
-                v_ar = v[:, idx_ar].contiguous()
-                result_ar = _flash_attn_func(q_ar.to(torch.bfloat16), k_ar.to(torch.bfloat16), v_ar.to(torch.bfloat16), softmax_scale=softmax_scale, causal=True)
-                out_ar = result_ar[0] if isinstance(result_ar, tuple) else result_ar
-
-                # Pass 2: full (bidirectional) attention on all tokens
-                result_full = _flash_attn_func(q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16), softmax_scale=softmax_scale, causal=False)
-                out_full = result_full[0] if isinstance(result_full, tuple) else result_full
-
-                # Replace AR positions with causal result
-                out_full = out_full.clone()
-                out_full[:, idx_ar] = out_ar
-
-                # Output projection
-                attn_output = out_full.reshape(*input_shape, -1).contiguous()
-                attn_output = attn.o_proj(attn_output)
-                return attn_output, None
-
-            # Temporarily disable gradient checkpointing on the decoder layer
-            # to avoid nested checkpointing (the outer loop handles GC).
-            _saved_gc = decoder_layer.gradient_checkpointing
-            decoder_layer.gradient_checkpointing = False
-            decoder_layer.self_attn.forward = _custom_flash_attn
-            try:
-                hidden_states = decoder_layer(
-                    hidden_states,
-                    position_embeddings=(cos, sin),
-                )
-            finally:
-                decoder_layer.self_attn.forward = original_attn_forward
-                decoder_layer.gradient_checkpointing = _saved_gc
-
-            return hidden_states
-
         for layer_idx, decoder_layer in enumerate(text_model.layers):
             if use_gc:
                 hidden_states = torch.utils.checkpoint.checkpoint(
-                    _flash_layer_forward,
-                    hidden_states, decoder_layer, cos, sin, idx_ar,
+                    decoder_layer.forward_flash,
+                    hidden_states, (cos, sin), idx_ar,
                     use_reentrant=False,
                 )
             else:
-                hidden_states = _flash_layer_forward(
-                    hidden_states, decoder_layer, cos, sin, idx_ar,
+                hidden_states = decoder_layer.forward_flash(
+                    hidden_states, (cos, sin), idx_ar,
                 )
 
-            # DeepStack: inject visual features into the early decoder layers, mirroring
-            # the standard path in Qwen3VLTextModel.forward.
             if (
                 deepstack_visual_embeds is not None
                 and visual_pos_masks is not None
@@ -1393,7 +1388,6 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
             if return_mid_results_layers is not None and layer_idx in return_mid_results_layers:
                 mid_results.append(hidden_states)
 
-        # Final layer norm
         hidden_states = text_model.norm(hidden_states)
         return hidden_states, mid_results
 
@@ -1619,6 +1613,60 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
             cond_image_embeds=cond_image_embeds_out,
             cond_deepstack_image_embeds=cond_deepstack_image_embeds_out
         )
+
+    def forward_generation_step(
+        self,
+        inputs_embeds_text: torch.Tensor,
+        timestep: torch.Tensor,
+        vinputs: torch.Tensor,
+        position_ids: torch.Tensor,
+        token_types: torch.Tensor,
+        tms_mask: Optional[torch.Tensor] = None,
+        visual_pos_masks: Optional[torch.Tensor] = None,
+        deepstack_visual_embeds: Optional[list] = None,
+    ) -> torch.Tensor:
+        """Per-step forward for diffusion denoising.
+
+        Takes precomputed text embeddings and step-specific inputs.
+        Designed as a torch.compile target for the inner denoising loop.
+        """
+        batch_size = inputs_embeds_text.shape[0]
+
+        t_emb = self.t_embedder1(timestep)
+
+        if tms_mask is not None:
+            t_emb_expanded = t_emb.unsqueeze(1).expand(-1, inputs_embeds_text.shape[1], -1)
+            inputs_embeds = torch.where(
+                tms_mask.unsqueeze(-1).expand_as(inputs_embeds_text),
+                t_emb_expanded,
+                inputs_embeds_text,
+            )
+        else:
+            inputs_embeds = inputs_embeds_text
+
+        vinputs_embedded = self.x_embedder(vinputs).to(inputs_embeds.dtype)
+        inputs_embeds = torch.cat([inputs_embeds, vinputs_embedded], dim=1)
+
+        if token_types.dim() == 1:
+            token_types = token_types.unsqueeze(0)
+        if token_types.shape[0] == 1 and batch_size > 1:
+            token_types = token_types.expand(batch_size, -1)
+
+        if visual_pos_masks is not None:
+            vinputs_seq_len = vinputs_embedded.shape[1]
+            if visual_pos_masks.shape[0] != batch_size:
+                visual_pos_masks = visual_pos_masks.expand(batch_size, -1)
+            vinputs_pad = visual_pos_masks.new_zeros(visual_pos_masks.shape[0], vinputs_seq_len)
+            visual_pos_masks = torch.cat([visual_pos_masks, vinputs_pad], dim=1)
+
+        hidden_states, _ = self._run_decoder_flash(
+            inputs_embeds, position_ids, token_types,
+            visual_pos_masks=visual_pos_masks,
+            deepstack_visual_embeds=deepstack_visual_embeds,
+        )
+
+        x_pred = self.final_layer2(hidden_states)
+        return x_pred
 
     @auto_docstring
     @check_model_inputs
